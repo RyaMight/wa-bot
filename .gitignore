@@ -7,3 +7,4 @@ session/*
 npm-debug.log*
 *.log
 .DS_Store
+session/
