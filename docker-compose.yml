@@ -1,0 +1,70 @@
+# Bot Stiker Suara WhatsApp
+#
+# Login pertama memakai kode tautan (bukan QR):
+#   1. Isi WA_PHONE_NUMBER di .env
+#   2. docker compose up -d --build
+#   3. docker logs -f wa-sticker-bot
+#   4. Masukkan kode 8 karakter dari log ke WhatsApp > Perangkat tertaut
+#
+# Jalankan:
+#   cp .env.example .env
+#   nano .env                         # isi WA_PHONE_NUMBER=628...
+#   mkdir -p session
+#   sudo chown -R 1000:1000 session   # Linux, agar user "node" bisa menulis
+#   docker compose up -d --build
+
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wa-sound-sticker-bot:latest
+    container_name: wa-sticker-bot
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+    # Penting untuk Chromium/Puppeteer agar tidak crash kehabisan shared memory.
+    shm_size: "1gb"
+
+    environment:
+      NODE_ENV: production
+      PUPPETEER_EXECUTABLE_PATH: /usr/bin/chromium
+      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+
+      # sessionId=session + path /app/session -> /app/session/session.data.json
+      WA_SESSION_ID: session
+      WA_SESSION_DATA_PATH: /app/session
+
+      # Wajib untuk login pertama. Format internasional tanpa +.
+      # Contoh: 628123456789 (nomor 08123456789 juga dinormalisasi).
+      # Setelah session tersimpan, baris ini boleh dibiarkan; kode tidak diminta lagi.
+      WA_PHONE_NUMBER: "${WA_PHONE_NUMBER:-}"
+
+      # Bisa dioverride lewat file .env
+      STICKER_MAX_SECONDS: "${STICKER_MAX_SECONDS:-9}"
+      STICKER_FPS: "${STICKER_FPS:-15}"
+      STICKER_QUALITY: "${STICKER_QUALITY:-0.6}"
+      STICKER_PACK: "${STICKER_PACK:-Stiker Suara}"
+      STICKER_AUTHOR: "${STICKER_AUTHOR:-WA Sticker Bot}"
+      MAX_MEDIA_MB: "${MAX_MEDIA_MB:-64}"
+      TZ: "${TZ:-Asia/Jakarta}"
+
+      # Opsional: aktifkan enkripsi session sendiri.
+      # Gunakan base64 32 byte, contoh: openssl rand -base64 32
+      # Jangan mengganti nilainya setelah session dibuat, atau session lama
+      # tidak bisa dibuka.
+      # WA_SESSION_DATA_ENCRYPTION_KEY: "${WA_SESSION_DATA_ENCRYPTION_KEY}"
+
+    volumes:
+      # Session disimpan di host agar restart/rebuild tidak perlu login ulang.
+      - ./session:/app/session
+
+    # Bot SDK tidak membuka port HTTP. Tidak ada "ports:" di sini.
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

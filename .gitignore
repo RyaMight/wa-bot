@@ -1,0 +1,9 @@
+node_modules/
+session/*
+!session/.gitkeep
+.env
+.env.*
+!.env.example
+npm-debug.log*
+*.log
+.DS_Store

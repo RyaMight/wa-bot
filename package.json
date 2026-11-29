@@ -1,0 +1,27 @@
+{
+  "name": "wa-sound-sticker-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot WhatsApp untuk membuat stiker bersuara (sound sticker) dan stiker biasa menggunakan @open-wa/wa-automate.",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@open-wa/wa-automate": "^5.15.0",
+    "fluent-ffmpeg": "^2.1.3"
+  },
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "sticker",
+    "sound-sticker",
+    "open-wa"
+  ],
+  "license": "MIT"
+}
