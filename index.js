@@ -1,36 +1,12 @@
 'use strict';
 
-/**
- * WA Sound Sticker Bot
- * --------------------
- * Bot WhatsApp untuk membuat:
- *  - Stiker bersuara (.sa) dari video yang memiliki audio
- *  - Stiker bersuara (.sa) dari gambar + voice note/audio (termasuk via reply)
- *  - Stiker tanpa suara (.s) dari gambar/video
- *
- * Catatan:
- *  - open-wa v5 sudah memiliki dukungan native untuk sound sticker melalui
- *    client.sendSticker(..., { audio }). ffmpeg hanya dipakai untuk memotong
- *    durasi dan menyiapkan audio mono Ogg Opus agar kompatibel.
- *  - Login pertama memakai linkCode (pairing code), bukan scan QR. open-wa
- *    tetap menjalankan Chromium di belakang layar; pengguna tidak perlu
- *    membuka atau menginstal Chromium secara manual.
- *  - Semua file sementara disimpan dalam satu folder kerja per pesan dan
- *    dihapus di blok finally, baik saat berhasil maupun gagal.
- */
-
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const readline = require('node:readline/promises');
 const ffmpeg = require('fluent-ffmpeg');
 const { create } = require('@open-wa/wa-automate');
-
-// ---------------------------------------------------------------------------
-// Konfigurasi
-// ---------------------------------------------------------------------------
 
 const SESSION_DIR = path.resolve(
   process.env.WA_SESSION_DATA_PATH || path.join(__dirname, 'session')
@@ -39,17 +15,14 @@ const SESSION_ID = process.env.WA_SESSION_ID || 'session';
 const BROWSER_PATH =
   process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium';
 
-// Batas durasi stiker: default 9 detik, boleh 8-10 detik.
-const MAX_STICKER_SECONDS = clampNumber(
-  Number(process.env.STICKER_MAX_SECONDS ?? 9),
-  8,
-  10,
-  9
+const MAX_STICKER_SECONDS = Math.min(
+  clampNumber(Number(process.env.STICKER_MAX_SECONDS ?? 8), 3, 10, 8),
+  8
 );
 const MAX_STICKER_MS = Math.round(MAX_STICKER_SECONDS * 1000);
 
 const STICKER_FPS = Math.round(
-  clampNumber(Number(process.env.STICKER_FPS ?? 15), 1, 30, 15)
+  clampNumber(Number(process.env.STICKER_FPS ?? 12), 1, 20, 12)
 );
 const STICKER_QUALITY = clampNumber(
   Number(process.env.STICKER_QUALITY ?? 0.6),
@@ -62,18 +35,42 @@ const MAX_MEDIA_BYTES = Math.round(
 );
 
 const STICKER_PACK =
-  cleanLabel(process.env.STICKER_PACK, 64) || 'Stiker Suara';
+  cleanLabel(process.env.STICKER_PACK, 64) || 'Rayasa';
 const STICKER_AUTHOR =
-  cleanLabel(process.env.STICKER_AUTHOR, 64) || 'WA Sticker Bot';
+  cleanLabel(process.env.STICKER_AUTHOR, 64) || 'Personal assistant';
 
-const PROCESSING_TEXT = '⏳ Memproses...';
-const SUCCESS_TEXT = '✅ Stiker berhasil dikirim.';
-const ERROR_MAX_LENGTH = 320;
+
+const AI_API_KEY = String(process.env.AI_API_KEY || "").trim();
+const AI_BASE_URL = String(process.env.AI_BASE_URL || "https://api.kenari.id/v1").trim().replace(/\/+$/, "");
+const AI_MODEL = String(process.env.AI_MODEL || "deepseek-v4-1-flash").trim();
+const AI_SYSTEM_PROMPT =
+  "Kamu adalah Rayasa Personal Assistant di WhatsApp. Jawab dengan ramah, ringkas, jelas, dan langsung ke inti dalam bahasa Indonesia. Gunakan format WhatsApp (*tebal*, _miring_, `kode`) secukupnya.";
+const aiHistories = new Map();
+
+const ERROR_MAX_LENGTH = 300;
 const MAX_SEEN_MESSAGES = 1000;
 
-// ---------------------------------------------------------------------------
-// Logging & error
-// ---------------------------------------------------------------------------
+const HELP_TEXT = [
+  '*Bot Stiker Aktif*',
+  '',
+  '> Kirim atau balas media dengan perintah berikut:',
+  '',
+  '*Perintah Utama*',
+  '- `.s` — stiker biasa (gambar atau video)',
+  '- `.sa` — stiker bersuara (video bersuara atau balas gambar + VN/audio, maks 8 detik)',
+  '- `.ai <tanya>` — tanya asisten AI (bisa reply pesan)',
+  '',
+  '*Opsi Adjust Frame (Opsional)*',
+  '- `.s full` / `.sa full` — ukuran penuh tanpa terpotong',
+  '- `.s top` / `.sa top` — fokus area atas',
+  '- `.s bottom` / `.sa bottom` — fokus area bawah',
+  '- `.s left` / `.sa left` — fokus area kiri',
+  '- `.s right` / `.sa right` — fokus area kanan',
+  '',
+  '*Kontrol Bot*',
+  '- `.help` — tampilkan panduan ini',
+  '- `.stop` — matikan bot sementara di chat ini',
+].join('\n');
 
 function timestamp() {
   return new Date().toISOString();
@@ -92,10 +89,6 @@ class UserError extends Error {
     if (cause) this.cause = cause;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Utilitas umum
-// ---------------------------------------------------------------------------
 
 function clampNumber(value, min, max, fallback) {
   if (!Number.isFinite(value)) return fallback;
@@ -216,18 +209,20 @@ function getQuotedMessage(message) {
   return Object.keys(merged).length > 0 ? merged : null;
 }
 
-const COMMAND_RE = /^\.(sa|s)(?:\s|$)/i;
+const COMMAND_RE = /^\.(sa|s)(?:\s+(full|fit|top|bottom|left|right|center))?(?:\s|$)/i;
+const VALID_FRAMES = new Set(['full', 'fit', 'top', 'bottom', 'left', 'right', 'center']);
 
 function extractCommand(text) {
   const match = COMMAND_RE.exec(String(text || '').trim());
-  return match ? match[1].toLowerCase() : null;
+  if (!match) return null;
+  const rawFrame = (match[2] || 'center').toLowerCase();
+  const frame = rawFrame === 'fit' ? 'full' : rawFrame;
+  return {
+    command: match[1].toLowerCase(),
+    frame: VALID_FRAMES.has(frame) ? frame : 'center',
+  };
 }
 
-/**
- * Perintah diambil dari caption/body pesan saat ini. Jika pesan saat ini tidak
- * memiliki teks (mis. voice note yang membalas gambar), perintah boleh berasal
- * dari pesan yang di-quote.
- */
 function resolveCommand(message, quoted) {
   const ownText = String(message?.caption || message?.body || '').trim();
   const ownCommand = extractCommand(ownText);
@@ -241,13 +236,6 @@ function resolveCommand(message, quoted) {
   return null;
 }
 
-/**
- * Menentukan sumber visual dan audio untuk sebuah perintah.
- *
- * .s  : gambar/video boleh dari pesan saat ini atau pesan yang di-reply.
- * .sa : visual dari pesan saat ini/di-reply, audio dari pesan audio yang
- *       tersedia, atau audio bawaan video jika visualnya video bersuara.
- */
 function selectSources(message, quoted, command) {
   const currentKind = classifyMessage(message);
   const quotedKind = classifyMessage(quoted);
@@ -265,12 +253,10 @@ function selectSources(message, quoted, command) {
 
   if (!visual) {
     if (command === 's') {
-      throw new UserError(
-        'Perintah .s membutuhkan gambar atau video. Kirim media dengan caption .s, atau balas media tersebut dengan .s.'
-      );
+      throw new UserError('Kirim atau balas gambar/video pakai caption `.s`.');
     }
     throw new UserError(
-      'Perintah .sa membutuhkan video bersuara, atau gambar + audio/voice note. Balas gambar dengan voice note ber-caption .sa, atau kirim video bersuara dengan caption .sa.'
+      'Kirim video bersuara pakai `.sa`, atau balas gambar dengan VN/audio pakai `.sa`.'
     );
   }
 
@@ -292,7 +278,7 @@ function selectSources(message, quoted, command) {
 
   if (!audioMessage && visualKind !== 'video') {
     throw new UserError(
-      'Stiker bersuara membutuhkan audio/voice note. Balas gambar dengan audio/voice note ber-caption .sa, atau kirim video yang memiliki suara.'
+      'Butuh audio atau VN. Balas gambar dengan VN pakai `.sa`, atau kirim video yang ada suaranya.'
     );
   }
 
@@ -304,9 +290,54 @@ function selectSources(message, quoted, command) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// ffmpeg
-// ---------------------------------------------------------------------------
+const ACTIVATED_FILE = path.join(SESSION_DIR, 'activated_chats.json');
+const activatedChats = new Set();
+
+function loadActivatedChats() {
+  try {
+    if (!fs.existsSync(ACTIVATED_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(ACTIVATED_FILE, 'utf8'));
+    if (Array.isArray(raw)) {
+      for (const id of raw) activatedChats.add(String(id));
+    }
+  } catch (error) {
+    log.warn(`Gagal memuat daftar aktivasi: ${error?.message || error}`);
+  }
+}
+
+function saveActivatedChats() {
+  try {
+    fs.writeFileSync(
+      ACTIVATED_FILE,
+      JSON.stringify([...activatedChats], null, 2),
+      { mode: 0o600 }
+    );
+  } catch (error) {
+    log.warn(`Gagal menyimpan daftar aktivasi: ${error?.message || error}`);
+  }
+}
+
+function chatKeysOf(message, chatId) {
+  const keys = new Set();
+  if (chatId) keys.add(chatId);
+  const author = serializedId(message?.author || message?.sender?.id);
+  if (author) keys.add(author);
+  const phone = String(message?.sender?.id || '').split('@')[0];
+  if (phone && /^\d+$/.test(phone)) keys.add(`${phone}@c.us`);
+  return [...keys];
+}
+
+function isChatActivated(message, chatId) {
+  return chatKeysOf(message, chatId).some((k) => activatedChats.has(k));
+}
+
+function setChatActivated(message, chatId, active) {
+  for (const k of chatKeysOf(message, chatId)) {
+    if (active) activatedChats.add(k);
+    else activatedChats.delete(k);
+  }
+  saveActivatedChats();
+}
 
 ffmpeg.setFfmpegPath(process.env.FFMPEG_PATH || 'ffmpeg');
 if (process.env.FFPROBE_PATH) {
@@ -317,22 +348,7 @@ function probeMedia(filePath) {
   return new Promise((resolve, reject) => {
     ffmpeg.ffprobe(filePath, (error, metadata) => {
       if (error) {
-        const message = String(error.message || error);
-        if (/ENOENT|not found|spawn ffprobe/i.test(message)) {
-          reject(
-            new UserError(
-              'ffprobe tidak ditemukan. Pastikan ffmpeg terpasang di server atau gunakan image Docker proyek ini.',
-              error
-            )
-          );
-        } else {
-          reject(
-            new UserError(
-              'Media tidak dapat dibaca. Pastikan format gambar/video/audio didukung.',
-              error
-            )
-          );
-        }
+        reject(new UserError('Media nggak kebaca, coba kirim ulang format standar.', error));
         return;
       }
       resolve(metadata);
@@ -352,27 +368,13 @@ function runFfmpeg(command) {
       .on('error', (error) => {
         const detail = stderrTail.slice(-6).join(' | ');
         if (detail) log.error('Detail ffmpeg:', detail);
-        const message = String(error?.message || error);
-        const missing = /ENOENT|not found|spawn ffmpeg/i.test(message);
-        reject(
-          new UserError(
-            missing
-              ? 'ffmpeg tidak ditemukan. Pasang ffmpeg atau gunakan image Docker proyek ini.'
-              : 'Gagal memproses media dengan ffmpeg. Format media mungkin tidak didukung.',
-            error
-          )
-        );
+        reject(new UserError('Gagal proses media di ffmpeg.', error));
       })
       .on('end', () => resolve())
       .run();
   });
 }
 
-/**
- * Ekstrak audio dari video/audio, potong ke batas durasi stiker, lalu encode
- * menjadi mono Ogg Opus 48 kHz. Format ini adalah format yang dipakai voice
- * note WhatsApp sehingga tidak perlu konversi tambahan di browser.
- */
 async function createStickerAudio(inputPath, outputPath, sourceKind) {
   const metadata = await probeMedia(inputPath);
   const streams = Array.isArray(metadata?.streams) ? metadata.streams : [];
@@ -380,11 +382,9 @@ async function createStickerAudio(inputPath, outputPath, sourceKind) {
 
   if (!hasAudio) {
     if (sourceKind === 'video') {
-      throw new UserError(
-        'Video tersebut tidak memiliki trek audio. Gunakan .s untuk membuat stiker tanpa suara.'
-      );
+      throw new UserError('Videonya nggak ada suaranya. Pakai `.s` aja buat stiker biasa.');
     }
-    throw new UserError('File audio tersebut tidak memiliki trek suara yang bisa dipakai.');
+    throw new UserError('File audionya kosong / nggak ada suara.');
   }
 
   await runFfmpeg(
@@ -404,20 +404,59 @@ async function createStickerAudio(inputPath, outputPath, sourceKind) {
 
   const stat = await fsp.stat(outputPath).catch(() => null);
   if (!stat || stat.size === 0) {
-    throw new UserError('Audio gagal diproses menjadi stiker bersuara.');
+    throw new UserError('Audio gagal diproses.');
   }
   if (stat.size > 1024 * 1024) {
-    throw new UserError(
-      'Audio hasil konversi terlalu besar (lebih dari 1 MB). Coba audio yang lebih pendek.'
-    );
+    throw new UserError('File audio terlalu besar, coba yang lebih pendek.');
   }
 
   return outputPath;
 }
 
-// ---------------------------------------------------------------------------
-// Media download & pemrosesan
-// ---------------------------------------------------------------------------
+async function prepareVisualFrame(inputPath, visualKind, frame, workDir, opts = {}) {
+  const size = opts.size || 512;
+  let vf = '';
+  if (frame === 'full') {
+    vf = `scale=${size}:${size}:force_original_aspect_ratio=decrease,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+  } else {
+    const posMap = {
+      center: 'x=(iw-ow)/2:y=(ih-oh)/2',
+      top: 'x=(iw-ow)/2:y=0',
+      bottom: 'x=(iw-ow)/2:y=ih-oh',
+      left: 'x=0:y=(ih-oh)/2',
+      right: 'x=iw-ow:y=(ih-oh)/2',
+    };
+    const pos = posMap[frame] || posMap.center;
+    vf = `crop=min(iw\\,ih):min(iw\\,ih):${pos},scale=${size}:${size}`;
+  }
+
+  if (visualKind === 'image') {
+    const outPath = path.join(workDir, `framed-${crypto.randomUUID()}.png`);
+    await runFfmpeg(
+      ffmpeg(inputPath)
+        .outputOptions('-vf', vf)
+        .frames(1)
+        .output(outPath)
+    );
+    return outPath;
+  }
+
+  const safeFps = opts.fps || Math.min(STICKER_FPS, 11);
+  const crf = opts.crf || 28;
+  const outPath = path.join(workDir, `framed-${crypto.randomUUID()}.mp4`);
+  await runFfmpeg(
+    ffmpeg(inputPath)
+      .duration(MAX_STICKER_SECONDS)
+      .outputOptions('-vf', `${vf},fps=${safeFps}`)
+      .videoCodec('libx264')
+      .outputOptions('-pix_fmt', 'yuv420p')
+      .outputOptions('-preset', 'veryfast')
+      .outputOptions('-crf', String(crf))
+      .noAudio()
+      .output(outPath)
+  );
+  return outPath;
+}
 
 function bufferFromDataUrl(dataUrl, fallbackMime) {
   if (Buffer.isBuffer(dataUrl)) {
@@ -447,9 +486,6 @@ async function downloadMediaToFile(client, message, workDir, prefix) {
     dataUrl = await client.decryptMedia(message);
   } catch (error) {
     firstError = error;
-
-    // Beberapa pesan quoted hanya membawa stub. Coba ambil pesan lengkap
-    // berdasarkan ID lalu dekripsi ulang.
     const id = serializedId(message?.id);
     if (id) {
       try {
@@ -470,14 +506,14 @@ async function downloadMediaToFile(client, message, workDir, prefix) {
 
   if (!parsed || !parsed.buffer.length) {
     throw new UserError(
-      'Media tidak dapat diunduh. Kemungkinan media sudah kedaluwarsa atau belum selesai diunduh. Kirim ulang media lalu coba lagi.',
+      'Media gagal diunduh, coba kirim ulang medianya.',
       firstError
     );
   }
 
   if (parsed.buffer.length > MAX_MEDIA_BYTES) {
     throw new UserError(
-      `Media terlalu besar (${formatBytes(parsed.buffer.length)}). Batas saat ini ${formatBytes(MAX_MEDIA_BYTES)}.`
+      `File terlalu besar (${formatBytes(parsed.buffer.length)}), maksimal ${formatBytes(MAX_MEDIA_BYTES)}.`
     );
   }
 
@@ -498,7 +534,7 @@ async function downloadMediaToFile(client, message, workDir, prefix) {
 
 function buildStickerJob(visualKind, audioPath) {
   const job = {
-    fit: 'contain',
+    fit: 'cover',
     quality: STICKER_QUALITY,
     fps: STICKER_FPS,
     pack: STICKER_PACK,
@@ -525,107 +561,103 @@ async function cleanupWorkDir(dir) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Status & pesan error
-// ---------------------------------------------------------------------------
-
-async function updateStatus(client, chatId, statusId, text) {
-  if (statusId) {
-    try {
-      await client.editMessage(statusId, text);
-      return;
-    } catch (error) {
-      log.warn(`Gagal mengedit pesan status: ${error?.message || error}`);
-    }
-  }
-
+async function setReaction(client, messageId, emoji) {
+  const id = serializedId(messageId);
+  if (!id) return;
   try {
-    await client.sendText(chatId, text);
-  } catch (error) {
-    log.warn(`Gagal mengirim pesan status: ${error?.message || error}`);
+    if (typeof client.react === 'function') {
+      await client.react(id, emoji);
+    } else if (typeof client.sendReactionToMessage === 'function') {
+      await client.sendReactionToMessage(id, emoji);
+    }
+  } catch {
+    // Abaikan jika chat menolak reaksi tertentu
   }
 }
 
 function friendlyError(error) {
-  const raw = String(error?.message || error || 'Kesalahan tidak diketahui')
+  const raw = String(error?.message || error || 'error tidak diketahui')
     .replace(/\s+/g, ' ')
     .trim();
-
-  if (error?.outcome === 'unknown') {
-    return 'Status pengiriman stiker tidak pasti karena koneksi terputus. Periksa chat terlebih dahulu sebelum mencoba lagi.';
-  }
 
   if (error instanceof UserError) {
     return truncate(raw, ERROR_MAX_LENGTH);
   }
 
-  if (/sound sticker|audio sticker|sticker.*sound|sound.*sticker/i.test(raw)) {
-    return 'Stiker bersuara tidak didukung oleh akun/versi WhatsApp ini. Perbarui WhatsApp lalu coba lagi.';
+  if (/exceeds 120 frames/i.test(raw)) {
+    return 'Durasi/frame video kepanjangan, coba potong videonya di bawah 8 detik.';
   }
 
   if (/too (?:large|big)|exceeds?.*(?:size|limit)|500 ?kb/i.test(raw)) {
-    return 'Stiker terlalu besar. Gunakan video yang lebih pendek/sederhana, atau turunkan STICKER_FPS/STICKER_QUALITY.';
+    return 'Ukuran stiker kegedean, coba video yang lebih pendek/simpel.';
   }
 
-  if (/ENOENT.*ffmpeg|ffmpeg.*not found|spawn ffmpeg/i.test(raw)) {
-    return 'ffmpeg tidak ditemukan di server. Pasang ffmpeg atau gunakan image Docker proyek ini.';
-  }
-
-  if (/ENOENT.*ffprobe|ffprobe.*not found|spawn ffprobe/i.test(raw)) {
-    return 'ffprobe tidak ditemukan di server. Pasang ffmpeg atau gunakan image Docker proyek ini.';
-  }
-
-  if (/license/i.test(raw)) {
-    return 'Fitur ini memerlukan lisensi open-wa yang valid. Periksa konfigurasi lisensi Anda.';
-  }
-
-  return truncate(`Kesalahan: ${raw}`, ERROR_MAX_LENGTH);
+  return truncate(`Gagal: ${raw}`, ERROR_MAX_LENGTH);
 }
 
-// ---------------------------------------------------------------------------
-// Queue & idempotensi
-// ---------------------------------------------------------------------------
-
 const seenMessageIds = new Set();
+const recentMediaTriggers = new Map();
+const activeChatLocks = new Set();
 let jobQueue = Promise.resolve();
 
-function isDuplicateMessage(messageId) {
-  if (!messageId) return false;
-  if (seenMessageIds.has(messageId)) return true;
+function extractShortMsgKey(messageId) {
+  const parts = String(messageId || '').split('_');
+  return parts.length >= 3 ? parts[parts.length - 1] : String(messageId || '');
+}
 
-  seenMessageIds.add(messageId);
-  if (seenMessageIds.size > MAX_SEEN_MESSAGES) {
+function isDuplicateMessage(message, chatId, fingerprint) {
+  const messageId = serializedId(message?.id);
+  const shortId = extractShortMsgKey(messageId);
+
+  for (const id of [messageId, shortId]) {
+    if (!id) continue;
+    if (seenMessageIds.has(id)) return true;
+    seenMessageIds.add(id);
+  }
+  while (seenMessageIds.size > MAX_SEEN_MESSAGES) {
     const oldest = seenMessageIds.values().next().value;
     if (oldest) seenMessageIds.delete(oldest);
+    else break;
+  }
+
+  const mediaSig =
+    message?.filehash ||
+    message?.deprecatedMms3Url ||
+    `${message?.t || ''}|${message?.size || ''}|${fingerprint}`;
+
+  const now = Date.now();
+  const last = recentMediaTriggers.get(mediaSig);
+  if (last && now - last < 20000) return true;
+  recentMediaTriggers.set(mediaSig, now);
+
+  while (recentMediaTriggers.size > MAX_SEEN_MESSAGES) {
+    const oldestKey = recentMediaTriggers.keys().next().value;
+    if (oldestKey) recentMediaTriggers.delete(oldestKey);
+    else break;
   }
   return false;
 }
 
-/**
- * Memproses job secara berurutan agar Chromium dan ffmpeg tidak dibanjiri
- * banyak proses berat sekaligus.
- */
 function enqueueJob(task) {
   const run = jobQueue.then(task, task);
   jobQueue = run.catch(() => {});
   return run;
 }
 
-// ---------------------------------------------------------------------------
-// Handler perintah
-// ---------------------------------------------------------------------------
-
-async function processStickerCommand(client, message, quoted, command) {
+async function processStickerCommand(client, message, quoted, parsedCmd) {
+  const { command, frame } = parsedCmd;
   const chatId = chatIdOf(message);
+  const messageId = serializedId(message.id);
   const startedAt = Date.now();
-  let statusId = null;
   let workDir = null;
 
   try {
-    statusId = await client.sendText(chatId, PROCESSING_TEXT);
+    const sources = selectSources(message, quoted, command);
+
+    await setReaction(client, messageId, '⏳');
+
     workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wa-sticker-'));
 
-    const sources = selectSources(message, quoted, command);
     const visual = await downloadMediaToFile(
       client,
       sources.visual,
@@ -655,37 +687,153 @@ async function processStickerCommand(client, message, quoted, command) {
           'video'
         );
       } else {
-        throw new UserError('Stiker bersuara membutuhkan audio/voice note.');
+        throw new UserError('Butuh audio atau VN.');
       }
     }
 
-    const job = buildStickerJob(sources.visualKind, audioPath);
+    const attempts =
+      sources.visualKind === 'video'
+        ? [
+            { size: 416, fps: 11, quality: 0.48, crf: 28 },
+            { size: 352, fps: 9, quality: 0.40, crf: 30 },
+            { size: 288, fps: 8, quality: 0.32, crf: 32 },
+          ]
+        : [{ size: 512, quality: STICKER_QUALITY }];
 
-    log.info(
-      `Mengirim stiker ${command === 'sa' ? 'bersuara' : 'tanpa suara'} ke ${chatId} ` +
-        `(visual=${sources.visualKind}, audio=${audioPath ? 'ya' : 'tidak'}, ` +
-        `durasi maks=${MAX_STICKER_SECONDS}s)`
-    );
+    let sent = false;
+    let lastSendErr = null;
 
-    await client.sendSticker(chatId, visual.path, job);
-    await updateStatus(client, chatId, statusId, SUCCESS_TEXT);
+    for (let i = 0; i < attempts.length; i++) {
+      const opt = attempts[i];
+      try {
+        const finalVisualPath = await prepareVisualFrame(
+          visual.path,
+          sources.visualKind,
+          frame,
+          workDir,
+          opt
+        );
 
-    log.info(
-      `Stiker terkirim ke ${chatId} dalam ${Date.now() - startedAt} ms`
-    );
+        const job = buildStickerJob(sources.visualKind, audioPath);
+        job.quality = opt.quality;
+        if (opt.fps) job.fps = opt.fps;
+
+        log.info(
+          `Mengirim stiker ${command === 'sa' ? 'bersuara' : 'tanpa suara'} ke ${chatId} ` +
+            `(visual=${sources.visualKind}, frame=${frame}, attempt=${i + 1}, audio=${audioPath ? 'ya' : 'tidak'})`
+        );
+
+        await client.sendSticker(chatId, finalVisualPath, job);
+        sent = true;
+        break;
+      } catch (err) {
+        lastSendErr = err;
+        const msg = String(err?.message || err);
+        if (
+          sources.visualKind === 'video' &&
+          /too detailed|too (?:large|big)|500 ?kb|exceeds/i.test(msg) &&
+          i < attempts.length - 1
+        ) {
+          log.warn(`Video terlalu detail pada attempt ${i + 1}, kompresi ulang...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!sent && lastSendErr) throw lastSendErr;
+
+    await setReaction(client, messageId, '✅');
+    log.info(`Stiker terkirim ke ${chatId} dalam ${Date.now() - startedAt} ms`);
   } catch (error) {
     log.error(
       `Gagal memproses .${command} untuk ${chatId}:`,
       error?.stack || error
     );
-    await updateStatus(
-      client,
-      chatId,
-      statusId,
-      `❌ Gagal: ${friendlyError(error)}`
-    );
+    await setReaction(client, messageId, '❗');
+    await client.sendText(chatId, friendlyError(error)).catch(() => {});
   } finally {
+    activeChatLocks.delete(chatId);
     await cleanupWorkDir(workDir);
+  }
+}
+
+
+async function askAI(chatId, promptText) {
+  if (!AI_API_KEY || AI_API_KEY === "PASTE_API_KEY_KENARI_DISINI") {
+    throw new UserError("API key AI belum diisi di file `.env`.");
+  }
+
+  const history = aiHistories.get(chatId) || [];
+  const messages = [
+    { role: "system", content: AI_SYSTEM_PROMPT },
+    ...history,
+    { role: "user", content: promptText },
+  ];
+
+  const res = await fetch(`${AI_BASE_URL}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${AI_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: AI_MODEL,
+      messages,
+      temperature: 0.7,
+      max_tokens: 1024,
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || data?.message || `HTTP ${res.status}`;
+    throw new UserError(`AI error: ${errMsg}`);
+  }
+
+  const reply = String(data?.choices?.[0]?.message?.content || "").trim();
+  if (!reply) {
+    throw new UserError("AI tidak memberikan jawaban.");
+  }
+
+  const nextHistory = [
+    ...history,
+    { role: "user", content: promptText },
+    { role: "assistant", content: reply },
+  ].slice(-8);
+  aiHistories.set(chatId, nextHistory);
+
+  return reply;
+}
+
+async function processAiCommand(client, message, quoted, promptRaw) {
+  const chatId = chatIdOf(message);
+  const messageId = serializedId(message.id);
+
+  try {
+    await setReaction(client, messageId, "⏳");
+
+    const quotedText = String(quoted?.caption || quoted?.body || "").trim();
+    let finalPrompt = promptRaw;
+    if (quotedText && promptRaw) {
+      finalPrompt = `Konteks pesan yang dibalas: "${quotedText}"\n\nPertanyaan: ${promptRaw}`;
+    } else if (quotedText && !promptRaw) {
+      finalPrompt = `Jelaskan atau tanggapi pesan ini: "${quotedText}"`;
+    }
+
+    if (!finalPrompt) {
+      throw new UserError("Tulis pertanyaan setelah `.ai`, misalnya: `.ai halo siapa kamu?`");
+    }
+
+    const answer = await askAI(chatId, finalPrompt);
+    await client.sendText(chatId, answer);
+    await setReaction(client, messageId, "✅");
+  } catch (error) {
+    log.error(`Gagal memproses .ai untuk ${chatId}:`, error?.stack || error);
+    await setReaction(client, messageId, "❗");
+    await client.sendText(chatId, friendlyError(error)).catch(() => {});
+  } finally {
+    activeChatLocks.delete(chatId);
   }
 }
 
@@ -696,36 +844,106 @@ function handleIncomingMessage(client, message) {
     const chatId = chatIdOf(message);
     if (!chatId || chatId === 'status@broadcast') return;
 
-    const quoted = getQuotedMessage(message);
-    const command = resolveCommand(message, quoted);
-    if (!command) return;
+    const rawBody = String(message?.caption || message?.body || '').trim();
+    const controlMatch = /^\.(start|help|menu|stop)(?:\s|$)/i.exec(rawBody);
 
-    const messageId = serializedId(message.id);
-    if (isDuplicateMessage(messageId)) {
-      log.warn(`Pesan duplikat diabaikan: ${messageId}`);
+    if (controlMatch) {
+      const ctrl = controlMatch[1].toLowerCase();
+      const ctrlKey = `ctrl:${ctrl}:${serializedId(message.id) || message.t || ''}`;
+      if (isDuplicateMessage(message, chatId, ctrlKey)) return;
+
+      if (ctrl === 'start') {
+        setChatActivated(message, chatId, true);
+        log.info(`Bot diaktifkan untuk ${chatId} via .start`);
+        void client.sendText(chatId, HELP_TEXT);
+        return;
+      }
+
+      if (ctrl === 'help' || ctrl === 'menu') {
+        void client.sendText(chatId, HELP_TEXT);
+        return;
+      }
+
+      if (ctrl === 'stop') {
+        setChatActivated(message, chatId, false);
+        log.info(`Bot dinonaktifkan untuk ${chatId} via .stop`);
+        void client.sendText(chatId, 'Bot dimatikan. Ketik `.start` kalau mau pakai lagi.');
+        return;
+      }
+    }
+
+
+    const aiMatch = /^\.ai(?:\s+([\s\S]*))?$/i.exec(rawBody);
+    if (aiMatch) {
+      if (!isChatActivated(message, chatId)) {
+        const promptKey = `unactivated-ai:${serializedId(message.id) || message.t || ""}`;
+        if (!isDuplicateMessage(message, chatId, promptKey)) {
+          void setReaction(client, message.id, "❗");
+          void client.sendText(
+            chatId,
+            "Bot belum aktif di chat ini. Ketik `.start` dulu untuk mulai."
+          );
+        }
+        return;
+      }
+
+      const promptText = String(aiMatch[1] || "").trim();
+      const fingerprint = `ai:${promptText.slice(0, 32)}`;
+      if (activeChatLocks.has(chatId) || isDuplicateMessage(message, chatId, fingerprint)) {
+        return;
+      }
+
+      activeChatLocks.add(chatId);
+      const quotedForAi = getQuotedMessage(message);
+      enqueueJob(() => processAiCommand(client, message, quotedForAi, promptText)).catch(
+        (error) => {
+          activeChatLocks.delete(chatId);
+          log.error("Kesalahan antrean AI:", error?.stack || error);
+        }
+      );
       return;
     }
 
+    const quoted = getQuotedMessage(message);
+    const parsedCmd = resolveCommand(message, quoted);
+    if (!parsedCmd) return;
+
+    if (!isChatActivated(message, chatId)) {
+      const promptKey = `unactivated:${serializedId(message.id) || message.t || ''}`;
+      if (!isDuplicateMessage(message, chatId, promptKey)) {
+        void setReaction(client, message.id, '❗');
+        void client.sendText(
+          chatId,
+          'Bot belum aktif di chat ini. Ketik `.start` dulu untuk mulai dan lihat daftar perintah.'
+        );
+      }
+      return;
+    }
+
+    const { command, frame } = parsedCmd;
+    const messageId = serializedId(message.id);
+    const fingerprint = `${command}:${frame}:${message.type || ''}`;
+
+    if (activeChatLocks.has(chatId) || isDuplicateMessage(message, chatId, fingerprint)) {
+      log.warn(`Event duplikat/concurrent diabaikan untuk ${chatId}`);
+      return;
+    }
+
+    activeChatLocks.add(chatId);
     log.info(
-      `Perintah .${command} dari ${chatId} (pesan ${messageId || 'tanpa-id'})`
+      `Perintah .${command} (${frame}) dari ${chatId} (pesan ${messageId || 'tanpa-id'})`
     );
 
     enqueueJob(() =>
-      processStickerCommand(client, message, quoted, command)
+      processStickerCommand(client, message, quoted, parsedCmd)
     ).catch((error) => {
-      log.error(
-        'Kesalahan tak terduga di antrean:',
-        error?.stack || error
-      );
+      activeChatLocks.delete(chatId);
+      log.error('Kesalahan tak terduga di antrean:', error?.stack || error);
     });
   } catch (error) {
     log.error('Kesalahan saat membaca pesan:', error?.stack || error);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Startup & shutdown
-// ---------------------------------------------------------------------------
 
 function ensureSessionDir() {
   try {
@@ -733,97 +951,20 @@ function ensureSessionDir() {
     fs.accessSync(SESSION_DIR, fs.constants.R_OK | fs.constants.W_OK);
   } catch (error) {
     throw new Error(
-      `Folder sesi "${SESSION_DIR}" tidak dapat ditulis. ` +
-        'Di Docker/Linux jalankan: mkdir -p ./session && sudo chown -R 1000:1000 ./session. ' +
-        `Detail: ${error?.message || error}`
+      `Folder sesi "${SESSION_DIR}" tidak dapat ditulis. Detail: ${error?.message || error}`
     );
   }
-}
-
-function sessionFilePath() {
-  return path.join(SESSION_DIR, `${SESSION_ID}.data.json`);
-}
-
-function normalizePhoneNumber(raw) {
-  let digits = String(raw || '').replace(/\D/g, '');
-
-  // Kemudahan untuk nomor Indonesia: 08xxx -> 628xxx.
-  if (digits.startsWith('0')) {
-    digits = `62${digits.slice(1)}`;
-  }
-
-  if (digits.length < 8 || digits.length > 15) {
-    throw new Error(
-      'Nomor WhatsApp tidak valid. Gunakan format internasional tanpa +, contoh 628123456789.'
-    );
-  }
-
-  return digits;
-}
-
-async function promptPhoneNumber() {
-  if (!process.stdin.isTTY) {
-    throw new Error(
-      'Nomor WhatsApp belum diisi. Set WA_PHONE_NUMBER=628123456789 (format internasional tanpa +), lalu jalankan ulang. ' +
-        'Di Docker, isi WA_PHONE_NUMBER melalui file .env atau docker-compose.yml.'
-    );
-  }
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
-
-  try {
-    const answer = await rl.question(
-      'Masukkan nomor WhatsApp (contoh 628123456789 / 08123456789): '
-    );
-    return normalizePhoneNumber(answer);
-  } finally {
-    rl.close();
-  }
-}
-
-/**
- * open-wa v5 mendukung login lewat kode tautan (link code), bukan QR.
- * Nomor hanya diminta saat session belum ada. Setelah session tersimpan,
- * restart berikutnya langsung memakai session tersebut.
- */
-async function resolveLinkCode() {
-  if (fs.existsSync(sessionFilePath())) {
-    log.info(
-      `Session ditemukan di ${sessionFilePath()}. Tidak perlu kode tautan baru.`
-    );
-    return null;
-  }
-
-  if (process.env.WA_PHONE_NUMBER) {
-    const phone = normalizePhoneNumber(process.env.WA_PHONE_NUMBER);
-    log.info(`Login pertama: memakai kode tautan untuk nomor ${phone}.`);
-    return phone;
-  }
-
-  log.info(
-    'Session belum ada. Masukkan nomor WhatsApp untuk mendapatkan kode tautan.'
-  );
-  const phone = await promptPhoneNumber();
-  log.info(`Login pertama: memakai kode tautan untuk nomor ${phone}.`);
-  return phone;
 }
 
 function assertBrowserExecutable() {
   try {
     fs.accessSync(BROWSER_PATH, fs.constants.X_OK);
   } catch {
-    throw new Error(
-      `Chromium tidak ditemukan atau tidak dapat dieksekusi di "${BROWSER_PATH}". ` +
-        'Set PUPPETEER_EXECUTABLE_PATH ke path Chromium/Chrome yang valid. ' +
-        'Di Docker, path default adalah /usr/bin/chromium.'
-    );
+    throw new Error(`Chromium tidak ditemukan di "${BROWSER_PATH}".`);
   }
 }
 
-function buildCreateConfig(linkCode) {
+function buildCreateConfig() {
   const config = {
     sessionId: SESSION_ID,
     sessionDataPath: SESSION_DIR,
@@ -840,10 +981,6 @@ function buildCreateConfig(linkCode) {
       '--disable-gpu',
     ],
   };
-
-  if (linkCode) {
-    config.linkCode = linkCode;
-  }
 
   if (process.env.WA_LICENSE_KEY) {
     config.licenseKey = process.env.WA_LICENSE_KEY;
@@ -864,7 +1001,7 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
 
-  log.info(`Menerima ${signal}, menghentikan bot dengan aman...`);
+  log.info(`Menerima ${signal}, menghentikan bot...`);
   try {
     if (client) await client.stop(signal);
   } catch (error) {
@@ -875,43 +1012,21 @@ async function shutdown(signal) {
 }
 
 async function main() {
-  // Session file adalah kredensial. Batasi permission file yang dibuat proses.
   process.umask(0o077);
-
   ensureSessionDir();
+  loadActivatedChats();
   assertBrowserExecutable();
 
   log.info('====================================================');
   log.info(' WA Sound Sticker Bot');
   log.info(` Session  : ${SESSION_ID} (${SESSION_DIR})`);
-  log.info(` Chromium : ${BROWSER_PATH}`);
-  log.info(` ffmpeg   : ${process.env.FFMPEG_PATH || 'ffmpeg (PATH)'}`);
-  log.info(` Durasi   : maksimal ${MAX_STICKER_SECONDS} detik`);
+  log.info(` Durasi   : maksimal ${MAX_STICKER_SECONDS} detik (${STICKER_FPS} FPS)`);
   log.info(` Pack     : "${STICKER_PACK}"`);
-  log.info(` Author   : "${STICKER_AUTHOR}"`);
   log.info('====================================================');
 
-  const linkCode = await resolveLinkCode();
-
-  if (linkCode) {
-    log.info('Mode login: KODE TAUTAN (tanpa scan QR).');
-    log.info('Kode akan dicetak open-wa beberapa saat setelah baris ini.');
-    log.info(
-      'Buka WhatsApp > Perangkat tertaut > Tautkan perangkat > Tautkan dengan nomor telepon.'
-    );
-    log.info('Masukkan kode 8 karakter dari log ke ponsel kamu.');
-    log.info('Docker: lihat kode dengan "docker logs -f wa-sticker-bot".');
-  } else {
-    log.info('Session ditemukan. Menghubungkan tanpa kode tautan baru...');
-  }
-
-  client = await create(buildCreateConfig(linkCode));
+  client = await create(buildCreateConfig());
 
   log.info('✅ WhatsApp siap. Bot stiker aktif.');
-  log.info(
-    'Kirim video bersuara + caption .sa, atau balas gambar dengan voice note + caption .sa.'
-  );
-  log.info('Gunakan .s untuk stiker tanpa suara.');
 
   client.onMessage((message) => handleIncomingMessage(client, message));
 
